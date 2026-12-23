@@ -1,0 +1,71 @@
+name: Pusula GeckoView takibi
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 6 * * *'
+  release:
+    types: [published]
+  push:
+    branches: [main]
+    paths: ['.github/workflows/geckoview.yml']
+permissions:
+  contents: read
+  issues: write
+concurrency: pusula-geckoview
+jobs:
+  izle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Kararlı GeckoView ile son telefon APK’sını karşılaştır
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import os, re, io, json, hashlib, zipfile, subprocess
+          import urllib.request as http
+          import xml.etree.ElementTree as xml
+          repo = os.environ['GITHUB_REPOSITORY']
+          def api(path, *args):
+              data = subprocess.check_output(['gh','api','repos/'+repo+'/'+path,*args])
+              return json.loads(data)
+          def get(url, limit):
+              with http.urlopen(url, timeout=90) as f:
+                  data = f.read(limit+1)
+              if len(data)>limit:
+                  raise ValueError('Dosya çok büyük')
+              return data
+          source = 'https://maven.mozilla.org/maven2/org/mozilla/geckoview/geckoview/'
+          new = xml.fromstring(get(source+'maven-metadata.xml',2000000)).findtext('versioning/release')
+          if not re.fullmatch(r'\d+\.\d+\.\d{14}', new):
+              raise ValueError('GeckoView sürümü okunamadı')
+          rel = api('releases/latest')
+          apk, = [a for a in rel['assets'] if re.fullmatch(r'Pusula-Browser-\d+(?:\.\d+){1,2}\.apk',a['name'])]
+          url = apk['browser_download_url']
+          if not url.startswith('https://github.com/'+repo+'/releases/download/'):
+              raise ValueError('Beklenmeyen indirme adresi')
+          data = get(url, 536870912)
+          if 'sha256:'+hashlib.sha256(data).hexdigest()!=apk['digest']:
+              raise ValueError('APK özeti eşleşmedi')
+          with zipfile.ZipFile(io.BytesIO(data)) as z:
+              lib = z.getinfo('lib/arm64-v8a/libmozglue.so')
+              if lib.file_size>32000000:
+                  raise ValueError('Beklenmeyen motor dosyası')
+              version, build = re.search(rb'version=([0-9.]+)&buildid=(\d{14})',z.read(lib)).groups()
+          old = version.decode()
+          current = '.'.join(old.split('.')[:2])+'.'+build.decode()
+          details = f"{apk['name']} · Firefox {old} · GeckoView {current}\n\nMozilla kararlı sürümü {new}"
+          print(details)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              print(details,file=f)
+          def key(v):
+              return tuple(map(int,v.split('.')))
+          if key(new)<=key(current):
+              print('Daha yeni kararlı derleme yok.')
+          else:
+              title = 'GeckoView güncellemesi '+new
+              path = 'issues?state=all&creator=github-actions%5Bbot%5D&per_page=100'
+              if not any(i['title']==title for i in api(path)):
+                  body = details+'\n\n[Mozilla kaynağı]('+source+'maven-metadata.xml)\n\nPusula bağımlılığını güncelle, test et ve yeni imzalı APK yayımla.'
+                  issue = api('issues','-f','title='+title,'-f','body='+body,'-f','assignees[]='+repo.split('/')[0])
+                  print(issue['html_url'])
